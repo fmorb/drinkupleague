@@ -19,7 +19,45 @@ intents = discord.Intents.all()
 intents.message_content = True
 intents.members = True
 
-client = discord.Client(intents=intents)
+class MyClient(discord.Client):
+    async def setup_hook(self):
+        print("setup_hook fired!")
+
+    async def on_ready(self):
+        try:
+            print("on_ready fired!")
+            main_channel = self.get_channel(int(main_channel_id)) or await self.fetch_channel(int(main_channel_id))
+            role_channel = self.get_channel(int(role_channel_id)) or await self.fetch_channel(int(role_channel_id))
+            announcement_channel = self.get_channel(int(announcement_channel_id)) or await self.fetch_channel(int(announcement_channel_id))
+            general_channel = self.get_channel(int(general_channel_id)) or await self.fetch_channel(int(general_channel_id))
+            game_channel = self.get_channel(int(game_channel_id)) or await self.fetch_channel(int(game_channel_id))
+            signup_channel_obj = self.get_channel(int(signup_channel)) or await self.fetch_channel(int(signup_channel))
+            role_id = int(puRoleID)
+
+            inst.ready(self, role_channel, main_channel, announcement_channel, general_channel,
+                       game_channel, signup_channel_obj, voice_channels, role_id, primary_role_msg, secondary_role_msg, cursor, con, API_KEY)
+
+            with open('./settings.json') as f:
+                settings = json.load(f)
+
+            self.loop.create_task(inst.createGamesOnSchedule(settings['GameDays'], announcement_channel))
+            self.loop.create_task(inst.pollTournamentResults(game_channel))
+            print("Bot is ready! ✅")
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+
+    async def on_message(self, message):
+        if not hasattr(inst, 'client'):
+            return
+        await commands.parse(message, inst)
+
+    async def on_raw_reaction_add(self, reaction):
+        if not hasattr(inst, 'client'):
+            return
+        await commands.parseReaction(reaction, inst)
+
+client = MyClient(intents=intents)
 inst = serverInstance()
 
 # DEFINE Channel Names
@@ -40,40 +78,6 @@ puRoleID = os.getenv("ROLE_ID")
 primary_role_msg = os.getenv('PRIMARY_ROLE_MSG')
 secondary_role_msg = os.getenv('SECONDARY_ROLE_MSG')
 
-
-@client.event
-# Connection to Client is established
-async def on_ready():
-
-    # Get Channel() from ID
-    main_channel = client.get_channel(int(main_channel_id))
-    role_channel = client.get_channel(int(role_channel_id))
-    announcement_channel = client.get_channel(int(announcement_channel_id))
-    general_channel = client.get_channel(int(general_channel_id))
-    game_channel = client.get_channel(int(game_channel_id))
-    signup_channel_id = client.get_channel(int(signup_channel))
-    role_id = int(puRoleID)
-
-    inst.ready(client, role_channel, main_channel, announcement_channel, general_channel,
-               game_channel, signup_channel_id, voice_channels, role_id, primary_role_msg, secondary_role_msg, cursor, con, API_KEY)
-
-    with open('./settings.json') as f:
-        settings = json.load(f)
-
-    await inst.createGamesOnSchedule(settings['GameDays'], announcement_channel)
-
-
-@client.event
-# Event handler for Messages
-async def on_message(message):
-    if str(message.channel.id) in os.getenv('WATCHED_CHANNELS'):
-        await commands.parse(message, inst)
-
-
-@client.event
-# Event handler for Reactions
-async def on_raw_reaction_add(reaction):
-    await commands.parseReaction(reaction, inst)
 
 
 def main():

@@ -1,4 +1,5 @@
 from rasp import rasp
+from fun_commands import FUN_COMMANDS
 import re
 
 
@@ -16,6 +17,9 @@ class commands:
     async def dequeue(message, inst, args):
         await inst.removeFromQueue(message.author.id, message.channel)
 
+    async def queueList(message, inst, args):
+        await inst.showQueue(message.channel)
+
     async def switchQueueState(message, inst, args):
         user_id = message.author.id
         admin_check = await inst.checkAdmin(user_id)
@@ -29,16 +33,15 @@ class commands:
             await message.channel.send("Queue is enabled")
 
     async def signup(message, inst, args):
+        print(f"[signup] message.channel.id={message.channel.id}, signup_channel.id={inst.getSignupChannel().id}, match={message.channel.id == inst.getSignupChannel().id}")
         if (message.channel == inst.getSignupChannel()):
             try:
                 signUpSuccess = await inst.signUpPlayer(args, message)
             except Exception as e:
-                await message.channel.send(e)
-                signUpSuccess = False
-            finally:
-                # Give access to '#select-roles' channel
-                if (signUpSuccess is False):
-                    await message.channel.send("Failed 😔 please try again!")
+                await message.channel.send(f"{e}")
+                await message.channel.send("Failed 😔 please try again!")
+                return
+            if signUpSuccess is True:
                 await inst.applyRole(message)
 
     async def addAccount(message, inst, args):
@@ -168,10 +171,59 @@ class commands:
             await message.channel.send(f"You need **10** players, you had *{len(idint_list)}*.")
 
     async def help(message, inst, args):
-        txt = "```List of commands:\n"
-        for command in commands.userCommands:
-            txt += f"!{command}\n"  # and a description
-        await message.channel.send(txt + "```")
+        # Core league commands (everything except fun commands)
+        fun_cmd_names = set(FUN_COMMANDS.keys())
+        core_cmds = [c for c in commands.userCommands if c not in fun_cmd_names]
+        fun_cmds = [c for c in commands.userCommands if c in fun_cmd_names]
+
+        if len(args) > 0 and args[0] == "2":
+            # Page 2: Fun commands
+            txt = "```🎭 Fun Commands (Page 2):\n\n"
+            descriptions = {
+                'shame': 'Public shaming with stats',
+                'diff': 'Compare two players',
+                'ego-check': 'Reality check on someone\'s ego',
+                'touch-grass': 'Tell someone to go outside',
+                'inting-report': 'File an inting report',
+                'ratio': 'Ratio someone with reactions',
+                'coinflip': 'Flip a coin to settle debates',
+                '1v1': 'Challenge someone to a 1v1',
+                'cope': 'Generate cope excuses for a player',
+                'fraudcheck': 'Investigate if someone is a fraud',
+                'tribunal': 'Put a player on trial',
+                'hot-take': 'Random spicy League take to debate',
+                'who-wins': 'AI predicts a head-to-head winner',
+                'roast-roulette': 'Spin the wheel, get roasted by AI',
+                'superlatives': 'Random yearbook-style superlative',
+                'auction': 'Auction off a player for betties',
+                'excuses': 'AI generates excuses for bad games',
+                'power-ranking': 'Tier list of two players',
+                'scouting-report': 'Full scouting report on a player',
+                'yearbook': 'Player yearbook quote + superlative',
+                'matchup': 'Side-by-side comparison of two players',
+                'lowlight': 'Highlight a player\'s worst stats',
+                'draft-race': 'Race to name 5 champs in a role',
+                'caught-in-4k': 'Expose someone\'s worst game on record',
+                'fortune': 'League fortune cookie prediction',
+                'sus': 'Fake investigation report on a player',
+                'confession': 'Anonymous league confession',
+                'villain-arc': 'Declare someone\'s villain arc',
+                'copypasta': 'Generate a Twitch copypasta with real stats',
+                'court-order': 'Ban someone from their worst champ',
+                'highlight': 'Hype up a player\'s best moments',
+            }
+            for cmd in fun_cmds:
+                desc = descriptions.get(cmd, '')
+                txt += f"!{cmd:20s} {desc}\n"
+            txt += "\nPage 1: !help  |  Page 2: !help 2"
+            await message.channel.send(txt + "```")
+        else:
+            # Page 1: Core commands
+            txt = "```📋 League Commands (Page 1):\n\n"
+            for cmd in core_cmds:
+                txt += f"!{cmd}\n"
+            txt += "\nPage 1: !help  |  Page 2: !help 2"
+            await message.channel.send(txt + "```")
 
     async def setMatch(message, inst, args):
         user_id = message.author.id
@@ -239,6 +291,10 @@ class commands:
     async def getGameDetails(message, inst, args):
         await inst.getGameDetails(message.channel)
 
+    async def checkResults(message, inst, args):
+        await message.channel.send("🔍 Checking for completed tournament games...")
+        await inst.checkTournamentResults(message.channel)
+
     async def updatePlayerMatchDetails(message, inst, args):
         await inst.updatePlayerMatchDetails(message.channel, args[0])
 
@@ -262,9 +318,87 @@ class commands:
             return
         await inst.setNicknames()
 
+    async def killboil(message, inst, args):
+        user_id = message.author.id
+        admin_check = await inst.checkAdmin(user_id)
+        if not admin_check:
+            return
+        if len(message.mentions) == 0:
+            await message.channel.send("Tag someone to kill+boil them!")
+            return
+        target = message.mentions[0]
+        member = message.guild.get_member(target.id)
+        if member:
+            import datetime
+            await member.timeout(datetime.timedelta(minutes=1), reason="kill+boiled")
+            await message.channel.send(f"🔪🫕 {target.mention} has been killed and boiled for 1 minute!")
+        else:
+            await message.channel.send("Couldn't find that user!")
+
+    # ─── Tournament Commands ─────────────────────────────────────────────
+
+    async def tourneyCreate(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        name = ' '.join(args) if args else "Tournament"
+        await inst.tourney_create(name, message.channel)
+
+    async def tourneyClose(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        await inst.tourney_close(message.channel)
+
+    async def tourneyDraft(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        await inst.tourney_draft(message.channel)
+
+    async def tourneyWin(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        if not args:
+            await message.channel.send("Usage: `!tourney-win <matchID>`")
+            return
+        try:
+            match_id = int(args[0])
+        except ValueError:
+            await message.channel.send("❌ Match ID must be a number.")
+            return
+        await inst.tourney_win(match_id, message.channel)
+
+    async def tourneyCancel(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        await inst.tourney_cancel(message.channel)
+
+    async def tourneyBracket(message, inst, args):
+        await inst.tourney_bracket(message.channel)
+
+    async def tourneyTeams(message, inst, args):
+        await inst.tourney_teams(message.channel)
+
+    async def tourneyStatus(message, inst, args):
+        await inst.tourney_status(message.channel)
+
+    async def tourneySet(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        if len(args) < 2:
+            await message.channel.send("Usage: `!tourney-set format single_elim` or `!tourney-set bestof 3`")
+            return
+        await inst.tourney_set(args[0].lower(), args[1].lower(), message.channel)
+
     userCommands = {
         'hello': hello,
         'queue': queue,
+        'queue-list': queueList,
+        'ql': queueList,
         'dequeue': dequeue,
         'signup': signup,
         'add-acc': addAccount,
@@ -298,6 +432,7 @@ class commands:
         'history-with': history_with,
         'update-puuids': updatePUUIDs,
         'get-game-details': getGameDetails,
+        'check-results': checkResults,
         'update-player-match-details': updatePlayerMatchDetails,
         'profile': profile,
         'update-api-key': updateAPIKey,
@@ -305,7 +440,18 @@ class commands:
         'role-distribution': roleDist,
         'betties': betties,
         'update-discord-names': updateDiscordNames,
-        'set-nicknames': setNicknames
+        'set-nicknames': setNicknames,
+        'kill+boil': killboil,
+        'tourney-create': tourneyCreate,
+        'tourney-close': tourneyClose,
+        'tourney-draft': tourneyDraft,
+        'tourney-win': tourneyWin,
+        'tourney-cancel': tourneyCancel,
+        'tourney-bracket': tourneyBracket,
+        'tourney-teams': tourneyTeams,
+        'tourney-status': tourneyStatus,
+        'tourney-set': tourneySet,
+        **FUN_COMMANDS
     }
 
     async def parseReaction(reaction, inst):

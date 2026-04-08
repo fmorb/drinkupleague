@@ -145,11 +145,9 @@ class Player:
 
     def updateLP(self, lp_change):
         self.LP += lp_change
-        self.update()
 
     def updateRating(self, rating_change):
         self.internalRating += rating_change
-        self.update()
 
     # Updates player in DB
     def update(self):
@@ -204,8 +202,8 @@ class Player:
         nameOfHighest = ''
         for name, accountID in res:
             rankList = self.con.execute(
-                f"""SELECT tier, division, lp, offset FROM Ranks 
-                JOIN Offset ON Ranks.season = offset.season and ranks.queue = offset.queue 
+                f"""SELECT tier, division, lp, Offset.[offset] FROM Ranks
+                JOIN Offset ON Ranks.season = Offset.season and Ranks.queue = Offset.queue
                 WHERE accountID = {accountID}""").fetchall()
             if len(rankList) > 0:
                 highestAccountMMR = ranks.getHighestMMR(rankList)
@@ -231,13 +229,17 @@ class Player:
         self.LP = result[11]
         self.signUpCount = result[10]
         self.missedGameCount = result[9]
+        self.ARAM_rating = result[12]
+        self.ARAM_LP = result[13]
+        self.ARAM_wins = result[14]
+        self.ARAM_losses = result[15]
 
     # Sets the rating of a new player based upon their highest account
 
     def updateMMR(self, mode="SR"):
-        res = self.cursor.execute(f"""SELECT tier, division, lp, offset FROM Ranks 
+        res = self.cursor.execute(f"""SELECT tier, division, lp, Offset.[offset] FROM Ranks
                 JOIN Account ON Account.accountID = Ranks.accountID
-                JOIN Offset ON Ranks.season = offset.season and ranks.queue = offset.queue 
+                JOIN Offset ON Ranks.season = Offset.season and Ranks.queue = Offset.queue
                 WHERE Account.playerID = {self.playerID};""").fetchall()
         if (len(res) == 0):
             print("no rank found for player " + str(self.get_username()))
@@ -245,8 +247,9 @@ class Player:
         else:
             maxMMR = ranks.getHighestMMR(res)
 
+        current_season = self.cursor.execute("SELECT MAX(season) FROM Match").fetchone()[0] or 1
         ratings = self.cursor.execute(
-            f"SELECT ratingChange FROM PlayerMatch JOIN Match ON Match.matchID = PlayerMatch.matchID WHERE playerID = {self.playerID} AND mode = '{mode}' AND season = 2").fetchall()
+            f"SELECT ratingChange FROM PlayerMatch JOIN Match ON Match.matchID = PlayerMatch.matchID WHERE playerID = {self.playerID} AND mode = '{mode}' AND season = {current_season}").fetchall()
         totalRatingChange = 0
         for rating, in ratings:
             totalRatingChange += rating
