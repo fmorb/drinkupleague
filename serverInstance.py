@@ -53,6 +53,7 @@ class serverInstance:
         self.currentMatches = []
         self.playerIDNameMapping = {}
         self.gameChannel = gameChannel
+        self.matchHistoryChannel = None
         self.roleID = roleID
         self.apiKey = apiKey
         self.rankWeights = [
@@ -137,16 +138,36 @@ class serverInstance:
                 # Lock queue and take snapshot AFTER the wait so late joiners are included
                 self.queue_locked = True
                 queue_snapshot = list(self.queue)
+                # Remove matched players from queue BEFORE ready checks
+                # Accepters from cancelled matches get re-added in run_ready_checks
+                # Non-accepters stay removed
+                matched_ids = set(queue_snapshot)
+                self.queue = [pid for pid in self.queue if pid not in matched_ids]
                 matches = await self.matchmakeV2(queue_snapshot)
                 accepted = await self.run_ready_checks(matches, channel)
                 if accepted:
+                    # Only create DB records for accepted matches
+                    for match in accepted:
+                        self.cursor.execute(
+                            f"INSERT INTO Match (matchTime, mode, season) VALUES ('{match.startTime}', 'SR', 2)")
+                        self.con.commit()
+                        match.matchID = self.cursor.lastrowid
+                        gametimeID = getattr(match, '_gametimeID', None)
+                        if gametimeID:
+                            try:
+                                for player in match.get_blue().get_player_list():
+                                    self.cursor.execute(f"""UPDATE PlayerGametime
+                                                        SET matchID = {match.matchID}, givenRole = '{player.role.upper()}'
+                                                        WHERE {player.playerID} = playerID and GametimeID = {gametimeID}""")
+                                for player in match.get_red().get_player_list():
+                                    self.cursor.execute(f"""UPDATE PlayerGametime
+                                                    SET matchID = {match.matchID}, givenRole = '{player.role.upper()}'
+                                                    WHERE {player.playerID} = playerID and GametimeID = {gametimeID}""")
+                                self.con.commit()
+                            except Exception as e:
+                                print(e)
                     self.currentMatches.extend(accepted)
                     await self.publish_matches(accepted, self.gameChannel)
-                # Remove players in accepted matches; keep requeued players from cancelled matches
-                accepted_player_ids = set()
-                for m in (accepted or []):
-                    accepted_player_ids.update(m.listOfUsers())
-                self.queue = [pid for pid in self.queue if pid not in accepted_player_ids]
                 await self.update_tournament_file()
             except Exception as e:
                 import traceback
@@ -159,10 +180,10 @@ class serverInstance:
     async def run_ready_checks(self, matches, queue_channel):
         """DM all players a ready check. Returns list of matches where all players accepted."""
         accepted_matches = []
-        for match in matches:
+        for match_idx, match in enumerate(matches, 1):
             player_ids = match.listOfUsers()
             total = len(player_ids)
-            state = ReadyCheckState(match.get_matchID(), player_ids)
+            state = ReadyCheckState(match_idx, player_ids)
 
             embed = discord.Embed(
                 title="MATCH READY!",
@@ -171,7 +192,6 @@ class serverInstance:
             )
             embed.add_field(name="⏰ Time Limit", value="2 minutes", inline=True)
             embed.add_field(name="👥 Players", value=f"0/{total}", inline=True)
-            embed.set_footer(text=f"Match #{match.get_matchID()}")
 
             # Send DM to each player with their own View instance
             for pid in player_ids:
@@ -221,16 +241,9 @@ class serverInstance:
                     if pid not in self.queue:
                         self.queue.append(pid)
                         requeued += 1
-                # Delete the match DB record
-                try:
-                    self.cursor.execute("DELETE FROM Match WHERE matchID = ?", (match.get_matchID(),))
-                    self.con.commit()
-                except Exception:
-                    pass
-
                 declined_str = ', '.join(non_accepter_names)
                 cancel_msg = (
-                    f"❌ Match **{match.get_matchID()}** cancelled — did not accept: **{declined_str}**. "
+                    f"❌ Match cancelled — did not accept: **{declined_str}**. "
                     f"{requeued} player(s) re-queued."
                 )
                 await queue_channel.send(cancel_msg)
@@ -501,11 +514,17 @@ After a win, post a screenshot of the victory and type !win (only one player on 
         message = await channel.fetch_message(messageID)
         msg = f"Users who reacted for game {emoji}:"
         playerIDs = []
+        reactingUsers = {}
         reactionList = message.reactions
         for reaction in reactionList:
             if reaction.emoji == emoji:
                 async for user in reaction.users():
+                    if user.id == self.client.user.id:
+                        continue
                     playerIDs.append(user.id)
+                    reactingUsers[user.id] = user
+
+        await self.alertUnregisteredSignups(playerIDs, reactingUsers, emoji)
 
         try:
             if mode == "aram":
@@ -528,6 +547,43 @@ After a win, post a screenshot of the victory and type !win (only one player on 
             print(f"[createGames] Error for game {emoji}: {e}")
             await self.gameChannel.send(f"GAME {emoji}:\nNot enough players signed up ({len(playerIDs)} reacted, need at least 10).")
 
+    async def alertUnregisteredSignups(self, playerIDs, reactingUsers, emoji):
+        """Notify users whose check-in won't register them in matchmaking because
+        they aren't in the Player table. Without this they were silently dropped."""
+        if not playerIDs:
+            return
+        placeholders = ','.join('?' * len(playerIDs))
+        registered = {
+            row[0] for row in self.cursor.execute(
+                f"SELECT discordID FROM Player WHERE discordID IN ({placeholders})",
+                playerIDs).fetchall()
+        }
+        unregistered = [pid for pid in playerIDs if pid not in registered]
+        if not unregistered:
+            return
+        signup_channel = self.getSignupChannel()
+        signup_hint = f" in {signup_channel.mention}" if signup_channel else ""
+        mentions = ' '.join(f"<@{pid}>" for pid in unregistered)
+        try:
+            await self.gameChannel.send(
+                f"⚠️ Game {emoji}: {mentions} — your check-in won't be counted because "
+                f"you aren't registered. Run `!signup <RiotName>#<tag>`{signup_hint} to register."
+            )
+        except Exception as e:
+            print(f"[SIGNUP-ALERT] Failed to post channel alert: {e}")
+        for pid in unregistered:
+            user = reactingUsers.get(pid)
+            if user is None:
+                continue
+            try:
+                await user.send(
+                    f"Heads up — you reacted to the check-in for game {emoji} but you aren't "
+                    f"registered, so you weren't entered into matchmaking. "
+                    f"Register with `!signup <RiotName>#<tag>`{signup_hint}."
+                )
+            except Exception as e:
+                print(f"[SIGNUP-ALERT] Could not DM {pid}: {e}")
+
     # Test function for MM troubleshooting
     async def mmTest(self, mode="SR"):
         discord_id_list = [165186656863780865, 225650967058710529, 413783321844383767, 197053913269010432, 187302526935105536, 574206308803412037, 197058147167371265, 127796716408799232, 180398163620790279,
@@ -543,8 +599,9 @@ After a win, post a screenshot of the victory and type !win (only one player on 
         await self.update_tournament_file()
 
     async def runSQL(self, message, args):
-        if message.author.id not in (225650967058710529, 197058147167371265, 296550478387347457, 371002806192308227):
-            return  # too dangerous
+        admin_check = await self.checkAdmin(message.author.id)
+        if not admin_check:
+            return
         res = self.cursor.execute(" ".join(args))
         response = ""
         for line in res.fetchall():
@@ -592,6 +649,7 @@ After a win, post a screenshot of the victory and type !win (only one player on 
         await message.channel.send(f"🎊 WPGG, remember to upload a post-game screenshot! (+{ratingChange:.0f}LP)")
         await self.getGameDetails(message.channel)
         await match.linkResult(message)
+        await self.post_match_history(match, winner_side, ratingChange)
 
     async def adminWin(self, message, match_id, side):
         correct_match = []
@@ -620,10 +678,90 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                 print(f"  Losers: {losers}")
                 await message.channel.send(f"🎊 Match *{match_id}* resolved, **{side}** side won! ({int(ratingChange)}LP)")
                 await match.linkResult(message)
+                await self.post_match_history(match, side, ratingChange)
             if len(correct_match) > 1:
                 await message.channel.send("Resolve Error, too many matches with this ID.")
         except:
             await message.channel.send("Resolver Error, ID is not an number.")
+
+    async def post_match_history(self, match, winner_side, ratingChange):
+        """Post match result embed to the match history channel with full game stats."""
+        if not self.matchHistoryChannel:
+            return
+        try:
+            winner_color = 0x3498db if winner_side == 'BLUE' else 0xe74c3c
+
+            # Try to get Riot match data for detailed stats
+            riot_stats = {}
+            try:
+                row = self.cursor.execute(
+                    "SELECT json FROM MatchDetails WHERE matchID = ?", (match.get_matchID(),)).fetchone()
+                if row:
+                    match_data = json.loads(row[0])
+                    for p in match_data["info"]["participants"]:
+                        riot_stats[p["riotIdGameName"].lower()] = p
+                        # Also index by summoner name as fallback
+                        if p.get("summonerName"):
+                            riot_stats[p["summonerName"].lower()] = p
+                    game_duration = match_data["info"]["gameDuration"]
+                    minutes = game_duration // 60
+                    seconds = game_duration % 60
+            except Exception as e:
+                print(f"[MATCH HISTORY] Could not load MatchDetails: {e}")
+                game_duration = None
+                minutes = 0
+                seconds = 0
+
+            embed = discord.Embed(
+                title=f"Match #{match.get_matchID()} — {winner_side} Wins",
+                description=f"**LP Change:** +{ratingChange:.0f} / -{ratingChange:.0f} | **Duration:** {minutes}:{seconds:02d}" if game_duration else f"**LP Change:** +{ratingChange:.0f} / -{ratingChange:.0f}",
+                color=winner_color
+            )
+
+            def format_team(team, team_name):
+                players = [team.get_top(), team.get_jg(), team.get_mid(), team.get_adc(), team.get_sup()]
+                lines = []
+                for p in players:
+                    name = p.get_username() or str(p.get_dID())
+                    # Try to find Riot stats by matching name
+                    stats = None
+                    for key in [name.lower(), name.split('-')[0].lower(), name.split('#')[0].lower()]:
+                        if key in riot_stats:
+                            stats = riot_stats[key]
+                            break
+                    # Fallback: try matching by puuid from Account table
+                    if not stats:
+                        try:
+                            puuid_row = self.cursor.execute(
+                                "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL LIMIT 1",
+                                (p.get_pID(),)).fetchone()
+                            if puuid_row:
+                                for rs in riot_stats.values():
+                                    if rs.get("puuid") == puuid_row[0]:
+                                        stats = rs
+                                        break
+                        except Exception:
+                            pass
+
+                    if stats:
+                        champ = stats["championName"]
+                        k, d, a = stats["kills"], stats["deaths"], stats["assists"]
+                        cs = stats["totalMinionsKilled"] + stats["neutralMinionsKilled"]
+                        dmg = stats["totalDamageDealtToChampions"]
+                        dmg_str = f"{dmg/1000:.1f}k" if dmg >= 1000 else str(dmg)
+                        lines.append(f"**{name}** ({champ})\n`{k}/{d}/{a}` | CS `{cs}` | DMG `{dmg_str}`")
+                    else:
+                        lines.append(f"**{name}**\n`No stats available`")
+                return "\n".join(lines)
+
+            embed.add_field(name="🔵 Blue Team", value=format_team(match.blueTeam, "BLUE"), inline=True)
+            embed.add_field(name="🔴 Red Team", value=format_team(match.redTeam, "RED"), inline=True)
+
+            await self.matchHistoryChannel.send(embed=embed)
+        except Exception as e:
+            print(f"[MATCH HISTORY] Error posting to match history channel: {e}")
+            import traceback
+            traceback.print_exc()
 
     # Scrape rank details from op.gg page
     async def signUpPlayer(self, msg_content, message_obj):
@@ -995,9 +1133,12 @@ After a win, post a screenshot of the victory and type !win (only one player on 
             "Origin": "https://developer.riotgames.com",
             "X-Riot-Token": self.apiKey
         }
+        if self.currentMatches:
+            print(f"[AUTO-RESOLVE] Polling {len(self.currentMatches)} active match(es)...")
         for match in list(self.currentMatches):
             tc = match.get_tournament_code()
             if not tc:
+                print(f"[AUTO-RESOLVE] Match {match.get_matchID()} has no tournament code — skipping")
                 continue
             # Get a PUUID from one of the blue team players (prefer main account)
             blue_player = match.blueTeam.get_player_list()[0]
@@ -1015,8 +1156,10 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                     await asyncio.sleep(int(r.headers.get('Retry-After', 5)))
                     continue
                 if r.status_code != 200:
+                    print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — Riot API returned {r.status_code} fetching match IDs")
                     continue
                 match_ids = r.json()
+                print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — checking {len(match_ids)} recent games for TC {tc[:20]}...")
                 # Check each recent game for our tournament code
                 for riot_match_id in match_ids:
                     r2 = requests.get(
@@ -1031,36 +1174,47 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                     game_tc = game_data.get("info", {}).get("tournamentCode", "")
                     if game_tc != tc:
                         continue
-                    # Verify multiple players from our match are in this game (guards against stale tournament codes)
-                    participants_puuids = {p["puuid"] for p in game_data.get("info", {}).get("participants", [])}
-                    verify_players = match.blueTeam.get_player_list()[:2] + match.redTeam.get_player_list()[:2]
-                    verified = 0
-                    for vp in verify_players:
-                        vp_row = self.cursor.execute(
-                            "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL ORDER BY main DESC LIMIT 1",
-                            (vp.get_pID(),)).fetchone()
-                        if vp_row and vp_row[0] in participants_puuids:
-                            verified += 1
-                    if verified < 3:
-                        print(f"[AUTO-RESOLVE] Tournament code matched but only {verified}/{len(verify_players)} players verified — skipping (likely stale match)")
+                    # Verify ALL 10 players are in this game on the correct teams (blue=100, red=200).
+                    # Check every account each player has, not just their main.
+                    puuid_to_team = {
+                        p["puuid"]: p.get("teamId")
+                        for p in game_data.get("info", {}).get("participants", [])
+                    }
+                    expected = [(p, 100) for p in match.blueTeam.get_player_list()] + \
+                               [(p, 200) for p in match.redTeam.get_player_list()]
+                    mismatched = []
+                    missing = []
+                    for vp, expected_team in expected:
+                        vp_rows = self.cursor.execute(
+                            "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL",
+                            (vp.get_pID(),)).fetchall()
+                        player_team = None
+                        for (vp_puuid,) in vp_rows:
+                            if vp_puuid in puuid_to_team:
+                                player_team = puuid_to_team[vp_puuid]
+                                break
+                        if player_team is None:
+                            missing.append(vp.get_username() or str(vp.get_pID()))
+                        elif player_team != expected_team:
+                            mismatched.append(vp.get_username() or str(vp.get_pID()))
+                    if missing or mismatched:
+                        print(f"[AUTO-RESOLVE] Tournament code matched but player verification failed for match {match.get_matchID()} — "
+                              f"missing={missing} mismatched_team={mismatched} (likely stale/wrong game)")
                         continue
                     # Skip remakes (games under 5 minutes)
                     game_duration = game_data.get("info", {}).get("gameDuration", 0)
                     if game_duration < 300:
                         print(f"[AUTO-RESOLVE] Skipping match {match.get_matchID()} — game duration {game_duration}s (likely a remake)")
                         continue
-                    # Wait until game has been over for at least 2 minutes
+                    # Log how long ago the game ended
                     game_end_ts = game_data.get("info", {}).get("gameEndTimestamp", 0)
                     if game_end_ts > 0:
                         seconds_since_end = (time.time() * 1000 - game_end_ts) / 1000
-                        if seconds_since_end < 120:
-                            print(f"[AUTO-RESOLVE] Match {match.get_matchID()} ended {seconds_since_end:.0f}s ago — waiting for end-of-game screen")
-                            break
-                    # Found the game — determine the winner
-                    # Find blue team player in participants
+                        print(f"[AUTO-RESOLVE] Match {match.get_matchID()} ended {seconds_since_end:.0f}s ago — resolving now")
+                    # Found the game — determine the winner using teamId (100=blue, 200=red)
                     winner = None
                     for participant in game_data["info"]["participants"]:
-                        if participant["puuid"] == puuid:
+                        if participant.get("teamId") == 100:
                             winner = "BLUE" if participant["win"] else "RED"
                             break
                     if winner is None:
@@ -1087,6 +1241,7 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                     print(f"  Winners: {winners}")
                     print(f"  Losers: {losers}")
                     await channel.send(f"🎊 Match **{match.get_matchID()}** auto-resolved from tournament code — **{winner}** wins! (+{ratingChange:.0f}LP)")
+                    await self.post_match_history(match, winner, ratingChange)
                     # Store match details
                     to_insert = (match.get_matchID(), json.dumps(game_data))
                     self.cursor.execute(
@@ -1097,10 +1252,84 @@ After a win, post a screenshot of the victory and type !win (only one player on 
             except Exception as e:
                 print(f"[AUTO-RESOLVE] Exception checking match {match.get_matchID()}: {e}")
 
+    async def test_auto_resolve(self, channel, match_id):
+        """Dry-run the auto-resolve flow against an already-resolved match to test the pipeline."""
+        row = self.cursor.execute(
+            "SELECT tournament_code FROM Match WHERE matchID = ?", (match_id,)).fetchone()
+        if not row or not row[0]:
+            await channel.send(f"Match {match_id} not found or has no tournament code.")
+            return
+        tc = row[0]
+        await channel.send(f"**Testing auto-resolve for Match {match_id}**\nTournament code: `{tc[:30]}...`")
+
+        # Get a PUUID from a player in that match
+        pm_row = self.cursor.execute(
+            "SELECT playerID FROM PlayerMatch WHERE matchID = ? LIMIT 1", (match_id,)).fetchone()
+        if not pm_row:
+            await channel.send("No PlayerMatch records found for this match.")
+            return
+        puuid_row = self.cursor.execute(
+            "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL ORDER BY main DESC LIMIT 1",
+            (pm_row[0],)).fetchone()
+        if not puuid_row:
+            await channel.send("No PUUID found for player.")
+            return
+        puuid = puuid_row[0]
+        await channel.send(f"Using PUUID: `{puuid[:20]}...`")
+
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "X-Riot-Token": self.apiKey
+        }
+
+        # Step 1: Fetch recent match IDs
+        import time as _time
+        t1 = _time.time()
+        url = f"https://europe.api.riotgames.com/lol/match/v5/matches/by-puuid/{puuid}/ids?count=10"
+        r = requests.get(url=url, headers=headers)
+        t2 = _time.time()
+        if r.status_code != 200:
+            await channel.send(f"Step 1 FAILED — Riot API returned {r.status_code} ({t2-t1:.1f}s)")
+            return
+        match_ids = r.json()
+        await channel.send(f"Step 1 OK — Got {len(match_ids)} recent matches ({t2-t1:.1f}s)")
+
+        # Step 2: Check each for tournament code
+        for i, riot_match_id in enumerate(match_ids):
+            t3 = _time.time()
+            r2 = requests.get(
+                f"https://europe.api.riotgames.com/lol/match/v5/matches/{riot_match_id}",
+                headers=headers)
+            t4 = _time.time()
+            if r2.status_code != 200:
+                await channel.send(f"Step 2.{i} — `{riot_match_id}` HTTP {r2.status_code} ({t4-t3:.1f}s)")
+                continue
+            game_data = r2.json()
+            game_tc = game_data.get("info", {}).get("tournamentCode", "")
+            game_duration = game_data.get("info", {}).get("gameDuration", 0)
+            game_end_ts = game_data.get("info", {}).get("gameEndTimestamp", 0)
+            mins_ago = ((_time.time() * 1000 - game_end_ts) / 1000 / 60) if game_end_ts else 0
+
+            tc_match = "MATCH" if game_tc == tc else "no match"
+            await channel.send(
+                f"Step 2.{i} — `{riot_match_id}` TC: {tc_match} | Duration: {game_duration//60}:{game_duration%60:02d} | {mins_ago:.0f}min ago ({t4-t3:.1f}s)")
+
+            if game_tc == tc:
+                # Found it — check winner
+                winner = None
+                for p in game_data["info"]["participants"]:
+                    if p["puuid"] == puuid:
+                        winner = "BLUE" if p["win"] else "RED"
+                        break
+                await channel.send(f"**Would resolve as: {winner} wins**\nTotal API time: {t4-t1:.1f}s")
+                return
+
+        await channel.send(f"Tournament code not found in last {len(match_ids)} matches.")
+
     async def pollTournamentResults(self, channel):
-        """Background loop that checks for completed tournament games every 2 minutes."""
+        """Background loop that checks for completed tournament games every 30 seconds."""
         while True:
-            await asyncio.sleep(120)
+            await asyncio.sleep(30)
             if len(self.currentMatches) > 0:
                 await self.checkTournamentResults(channel)
 
@@ -2022,23 +2251,9 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                     idx += 2
         print(
             f"After comparing {team_count**5} possibities across {(team_count**5)*team_count} teams, lowest max mmr diff found was {bestMaxMMRdiff}")
+        # Store gametimeID on each match so DB records can be created after acceptance
         for match in bestMatches:
-            self.cursor.execute(
-                f"INSERT INTO Match (matchTime, mode, season) VALUES ('{match.startTime}', 'SR', 2)")
-            self.con.commit()
-            match.matchID = self.cursor.lastrowid
-            try:
-                for player in match.get_blue().get_player_list():
-                    self.cursor.execute(f"""UPDATE PlayerGametime 
-                                        SET matchID = {match.matchID}, givenRole = '{player.role.upper()}'
-                                        WHERE {player.playerID} = playerID and GametimeID = {gametimeID}""")
-                for player in match.get_red().get_player_list():
-                    self.cursor.execute(f"""UPDATE PlayerGametime 
-                                    SET matchID = {match.matchID}, givenRole = '{player.role.upper()}'
-                                    WHERE {player.playerID} = playerID and GametimeID = {gametimeID}""")
-                self.con.commit()
-            except Exception as e:
-                print(e)
+            match._gametimeID = gametimeID
 
         return bestMatches
         # \step 6

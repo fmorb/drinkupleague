@@ -37,6 +37,12 @@ class MyClient(discord.Client):
             inst.ready(self, role_channel, main_channel, announcement_channel, general_channel,
                        game_channel, signup_channel_obj, voice_channels, role_id, primary_role_msg, secondary_role_msg, cursor, con, API_KEY)
 
+            # Match history channel
+            try:
+                inst.matchHistoryChannel = self.get_channel(1492691559940886559) or await self.fetch_channel(1492691559940886559)
+            except Exception:
+                print("⚠️ Could not find match history channel")
+
             with open('./settings.json') as f:
                 settings = json.load(f)
 
