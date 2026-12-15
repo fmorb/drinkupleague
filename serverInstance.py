@@ -1140,26 +1140,46 @@ After a win, post a screenshot of the victory and type !win (only one player on 
             if not tc:
                 print(f"[AUTO-RESOLVE] Match {match.get_matchID()} has no tournament code — skipping")
                 continue
-            # Get a PUUID from one of the blue team players (prefer main account)
-            blue_player = match.blueTeam.get_player_list()[0]
-            puuid_row = self.cursor.execute(
-                "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL ORDER BY main DESC LIMIT 1",
-                (blue_player.get_pID(),)).fetchone()
-            if not puuid_row:
+            # Which players' histories to search this poll. Blue player 1 is always tried first
+            # (cheap, usually enough). If their game is not found, one more player is tried each
+            # poll, rotating through all 10, so a game played on an alt account is still found.
+            # Every linked account of a searched player is checked, not just their main.
+            all_players = list(match.blueTeam.get_player_list()) + list(match.redTeam.get_player_list())
+            if not hasattr(self, "_tc_poll_counter"):
+                self._tc_poll_counter = {}
+            if not hasattr(self, "_tc_non_matching_ids"):
+                self._tc_non_matching_ids = set()
+            poll_n = self._tc_poll_counter.get(match.get_matchID(), 0)
+            self._tc_poll_counter[match.get_matchID()] = poll_n + 1
+            search_players = [all_players[0]]
+            if len(all_players) > 1:
+                search_players.append(all_players[1 + (poll_n % (len(all_players) - 1))])
+            search_puuids = []
+            for sp in search_players:
+                rows = self.cursor.execute(
+                    "SELECT puuid FROM Account WHERE playerID = ? AND puuid IS NOT NULL ORDER BY main DESC",
+                    (sp.get_pID(),)).fetchall()
+                for (sp_puuid,) in rows:
+                    if sp_puuid not in search_puuids:
+                        search_puuids.append(sp_puuid)
+            if not search_puuids:
                 continue
-            puuid = puuid_row[0]
             try:
-                # Fetch recent match IDs for this player
-                url = f"https://europe.api.riotgames.com/lol/match/v5/matches/by-puuid/{puuid}/ids?count=5"
-                r = requests.get(url=url, headers=headers)
-                if r.status_code == 429:
-                    await asyncio.sleep(int(r.headers.get('Retry-After', 5)))
-                    continue
-                if r.status_code != 200:
-                    print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — Riot API returned {r.status_code} fetching match IDs")
-                    continue
-                match_ids = r.json()
-                print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — checking {len(match_ids)} recent games for TC {tc[:20]}...")
+                # Fetch recent match IDs for each searched account, de-duplicated
+                match_ids = []
+                for puuid in search_puuids:
+                    url = f"https://europe.api.riotgames.com/lol/match/v5/matches/by-puuid/{puuid}/ids?count=5"
+                    r = requests.get(url=url, headers=headers)
+                    if r.status_code == 429:
+                        await asyncio.sleep(int(r.headers.get('Retry-After', 5)))
+                        continue
+                    if r.status_code != 200:
+                        print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — Riot API returned {r.status_code} fetching match IDs")
+                        continue
+                    for mid in r.json():
+                        if mid not in match_ids and mid not in self._tc_non_matching_ids:
+                            match_ids.append(mid)
+                print(f"[AUTO-RESOLVE] Match {match.get_matchID()} — checking {len(match_ids)} new games across {len(search_puuids)} account(s) for TC {tc[:20]}...")
                 # Check each recent game for our tournament code
                 for riot_match_id in match_ids:
                     r2 = requests.get(
@@ -1173,6 +1193,8 @@ After a win, post a screenshot of the victory and type !win (only one player on 
                     game_data = r2.json()
                     game_tc = game_data.get("info", {}).get("tournamentCode", "")
                     if game_tc != tc:
+                        # A finished game's tournament code never changes, so never refetch it
+                        self._tc_non_matching_ids.add(riot_match_id)
                         continue
                     # Verify ALL 10 players are in this game on the correct teams (blue=100, red=200).
                     # Check every account each player has, not just their main.
