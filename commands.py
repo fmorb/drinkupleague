@@ -295,6 +295,15 @@ class commands:
         await message.channel.send("🔍 Checking for completed tournament games...")
         await inst.checkTournamentResults(message.channel)
 
+    async def testAutoResolve(message, inst, args):
+        admin_check = await inst.checkAdmin(message.author.id)
+        if not admin_check:
+            return
+        if not args:
+            await message.channel.send("Usage: `!test-autoresolve <matchID>`")
+            return
+        await inst.test_auto_resolve(message.channel, int(args[0]))
+
     async def updatePlayerMatchDetails(message, inst, args):
         await inst.updatePlayerMatchDetails(message.channel, args[0])
 
@@ -433,6 +442,7 @@ class commands:
         'update-puuids': updatePUUIDs,
         'get-game-details': getGameDetails,
         'check-results': checkResults,
+        'test-autoresolve': testAutoResolve,
         'update-player-match-details': updatePlayerMatchDetails,
         'profile': profile,
         'update-api-key': updateAPIKey,
